@@ -1,0 +1,48 @@
+{
+  "slug": "openstack-desktop-instance",
+  "displayName": "OpenStack Desktop Instance",
+  "description": "A single OpenStack Nova server that installs a GNOME desktop at first boot for desktop sessions in the mode new_desktop, boots the plexsphere broker's cloud-init document, registers as a plexsphere node and admits WireGuard traffic on UDP 51820, with an optional floating IP. Ubuntu 26.04 is the only supported image.",
+  "version": "v1alpha1",
+  "providerKinds": ["openstack"],
+  "injectionStrategy": "cloud-init-user-data",
+  "meshRole": "node",
+  "parameterSchema": {
+    "parameters": [
+      {
+        "name": "imageId",
+        "type": "string",
+        "required": true,
+        "description": "Id of the Glance image the server boots from; the console lists the images the Cloud Credential's project can use. Ubuntu 26.04 is the only image the desktop is supported on.",
+        "source": "openstack.image"
+      },
+      {
+        "name": "flavorId",
+        "type": "string",
+        "required": true,
+        "description": "Id of the Nova flavor that sizes the server.",
+        "source": "openstack.flavor"
+      },
+      {
+        "name": "networkId",
+        "type": "string",
+        "required": true,
+        "description": "Id of the Neutron network the server's port attaches to, such as the private network an openstack-landing-zone of this Project composed.",
+        "source": "openstack.network"
+      },
+      {
+        "name": "availabilityZone",
+        "type": "string",
+        "required": false,
+        "description": "Name of the Nova availability zone the server is scheduled into; without it the cloud picks one.",
+        "source": "openstack.availability-zone"
+      },
+      {
+        "name": "floatingIpNetworkId",
+        "type": "string",
+        "required": false,
+        "description": "Id of the external Neutron network to allocate a floating IP from, so that peers outside the server's network reach its WireGuard port; without it the server gets no floating IP.",
+        "source": "openstack.external-network"
+      }
+    ]
+  }
+}

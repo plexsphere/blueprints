@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: Copyright 2026 plexsphere contributors
+# SPDX-License-Identifier: BUSL-1.1
+#
+# CompositeResourceDefinition for the OpenStack desktop instance
+# blueprint: one OpenStack Nova server that installs a GNOME desktop at
+# first boot, boots the plexsphere broker's cloud-init document and
+# registers as a plexsphere node, behind a security group that admits
+# plexd's WireGuard port, with an optional floating IP.
+apiVersion: apiextensions.crossplane.io/v2
+kind: CompositeResourceDefinition
+metadata:
+  name: xopenstackdesktopinstances.blueprints.plexsphere.com
+spec:
+  # The broker renders the composite into the Project namespace, and a
+  # namespaced composite composes only namespaced managed resources.
+  scope: Namespaced
+  group: blueprints.plexsphere.com
+  names:
+    kind: XOpenStackDesktopInstance
+    plural: xopenstackdesktopinstances
+  versions:
+    - name: v1alpha1
+      served: true
+      referenceable: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                parameters:
+                  type: object
+                  description: Free-form blueprint request parameters preserved verbatim for the composition to consume.
+                  x-kubernetes-preserve-unknown-fields: true
+                userData:
+                  type: string
+                  description: cloud-init user-data the broker renders; the composition sends it to the server as the first part of a multipart document.
+                cloudTags:
+                  type: object
+                  description: Propagation-resolved cloud-provider tags stamped by the broker at render time.
+                  additionalProperties:
+                    type: string
+            status:
+              type: object
+              properties:
+                securityGroupId:
+                  type: string
+                  description: Neutron id of the server's security group, which its port carries.
+                floatingIpPool:
+                  type: string
+                  description: Name of the external network floatingIpNetworkId names, the floating IP's pool.
+                floatingIpAddress:
+                  type: string
+                  description: Address of the floating IP associated with the server's port.

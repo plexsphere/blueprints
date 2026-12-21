@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import contextlib
+import email
 import io
 import json
 import re
@@ -560,6 +561,16 @@ class CatalogTest(unittest.TestCase):
                     "floatingIpNetworkId": "openstack.external-network",
                 },
             ),
+            "openstack-desktop-instance": (
+                "v1alpha1",
+                {
+                    "imageId": "openstack.image",
+                    "flavorId": "openstack.flavor",
+                    "networkId": "openstack.network",
+                    "availabilityZone": "openstack.availability-zone",
+                    "floatingIpNetworkId": "openstack.external-network",
+                },
+            ),
             "openstack-landing-zone": (
                 "v1alpha2",
                 {
@@ -583,34 +594,130 @@ class CatalogTest(unittest.TestCase):
                         self.assertIsInstance(description, str)
                         self.assertNotEqual("", description.strip())
 
-    def test_openstack_instance_filters_only_the_floating_ip_resources(self) -> None:
+    def test_openstack_server_entries_filter_only_the_floating_ip_resources(self) -> None:
         # function-cel-filter anchors each filter name as "^" + name + "$",
         # so an alternation without a group matches more than it names.
         # Patch-and-transform marks the composite unready whenever a
         # Required patch skips a template, so no template the filter can
         # drop may carry one: a server without a floating IP would never
         # become Ready.
-        comp = yaml.safe_load((ROOT / "catalog/openstack-instance/composition.yaml").read_text())
-        pipeline = comp["spec"]["pipeline"]
-        self.assertEqual(
-            ["render-openstack-instance", "filter-floating-ip", "ready"],
-            [step["step"] for step in pipeline],
+        for slug in ("openstack-instance", "openstack-desktop-instance"):
+            with self.subTest(slug=slug):
+                comp = yaml.safe_load((ROOT / "catalog" / slug / "composition.yaml").read_text())
+                pipeline = comp["spec"]["pipeline"]
+                self.assertEqual(
+                    ["render-" + slug, "filter-floating-ip", "ready"],
+                    [step["step"] for step in pipeline],
+                )
+                templates = pipeline[0]["input"]["resources"]
+                names = [template["name"] for template in templates]
+                self.assertEqual(
+                    [["floating-ip-network"], ["floating-ip", "floating-ip-association"]],
+                    [
+                        [name for name in names if re.search("^" + f["name"] + "$", name)]
+                        for f in pipeline[1]["input"]["filters"]
+                    ],
+                )
+                for template in templates:
+                    if not template["name"].startswith("floating-ip"):
+                        continue
+                    for patch in template.get("patches", []):
+                        with self.subTest(slug=slug, template=template["name"], patch=patch["toFieldPath"]):
+                            self.assertNotEqual("Required", patch.get("policy", {}).get("fromFieldPath"))
+
+    @staticmethod
+    def load_desktop_composition() -> tuple[dict, dict]:
+        """Return the openstack-desktop-instance composition and the patch
+        that copies spec.userData onto its server, an object inside it."""
+        comp = yaml.safe_load((ROOT / "catalog/openstack-desktop-instance/composition.yaml").read_text())
+        templates = comp["spec"]["pipeline"][0]["input"]["resources"]
+        server = next(t for t in templates if t["name"] == "openstack-desktop-instance")
+        patch = next(p for p in server["patches"] if p.get("fromFieldPath") == "spec.userData")
+        return comp, patch
+
+    def test_openstack_desktop_instance_composes_the_openstack_instance_server(self) -> None:
+        # A Composition cannot include another, and changed content under
+        # an imported version label is reported as drift, so the desktop
+        # entry copies openstack-instance v1alpha4. A change to one of the
+        # two fails here until the other follows or this test names the new
+        # difference.
+        comp, patch = self.load_desktop_composition()
+        fmt = patch["transforms"][0]["string"]["fmt"]
+        self.assertEqual([{"type": "string", "string": {"type": "Format", "fmt": fmt}}], patch.pop("transforms"))
+        want = yaml.safe_load((ROOT / "catalog/openstack-instance/composition.yaml").read_text())["spec"]["pipeline"]
+        want[0]["step"] = "render-openstack-desktop-instance"
+        templates = {template["name"]: template for template in want[0]["input"]["resources"]}
+        templates["openstack-instance"]["name"] = "openstack-desktop-instance"
+        templates["security-group"]["base"]["spec"]["forProvider"]["description"] = (
+            "Admits plexd's WireGuard port (UDP 51820) on one openstack-desktop-instance server."
         )
-        templates = pipeline[0]["input"]["resources"]
-        names = [template["name"] for template in templates]
+        self.assertEqual(want, comp["spec"]["pipeline"])
+
+        schemas = []
+        for slug in ("openstack-instance", "openstack-desktop-instance"):
+            schema = yaml.safe_load((ROOT / "catalog" / slug / "xrd.yaml").read_text())["spec"]["versions"][0]["schema"]
+            del schema["openAPIV3Schema"]["properties"]["spec"]["properties"]["userData"]["description"]
+            schemas.append(schema)
+        self.assertEqual(schemas[0], schemas[1])
+
+    def test_openstack_desktop_instance_takes_the_openstack_instance_parameters(self) -> None:
+        params = {}
+        image_descriptions = {}
+        for slug in ("openstack-instance", "openstack-desktop-instance"):
+            meta = json.loads((ROOT / "catalog" / slug / "metadata.json").read_text())
+            params[slug] = meta["parameterSchema"]["parameters"]
+            image = next(entry for entry in params[slug] if entry["name"] == "imageId")
+            image_descriptions[slug] = image.pop("description")
+        self.assertEqual(params["openstack-instance"], params["openstack-desktop-instance"])
+        # The console shows the description as the field's hint, the one
+        # place an operator learns which image the desktop needs.
+        self.assertIn("Ubuntu 26.04", image_descriptions["openstack-desktop-instance"])
+
+    def test_openstack_desktop_instance_user_data_is_a_multipart_document(self) -> None:
+        # Format runs fmt through Go's fmt.Sprintf: %s is the broker's
+        # document, and any other % would need doubling. Python's email
+        # package, which cloud-init parses user data with, counts the line
+        # break in front of a boundary as part of the boundary, so the first
+        # part is the broker's document byte for byte.
+        fmt = self.load_desktop_composition()[1]["transforms"][0]["string"]["fmt"]
+        self.assertEqual(1, fmt.count("%"))
+        self.assertIn("%s", fmt)
+        for doc in ("#cloud-config\nruncmd:\n- a\n", "#cloud-config\n", "#cloud-config", ""):
+            with self.subTest(doc=doc):
+                msg = email.message_from_string(fmt % doc)
+                self.assertEqual("multipart/mixed", msg.get_content_type())
+                self.assertEqual("1.0", msg["MIME-Version"])
+                parts = [part for part in msg.walk() if not part.is_multipart()]
+                self.assertEqual(
+                    ["text/cloud-config", "text/x-shellscript"],
+                    [part.get_content_type() for part in parts],
+                )
+                self.assertEqual(doc, parts[0].get_payload())
+
+    def test_openstack_desktop_instance_script_installs_gnome_shell_before_runcmd(self) -> None:
+        # cloud-init's scripts_user runs the files of its scripts directory
+        # in sorted order, the broker's runcmd among them, so the packages
+        # are in place before runcmd joins plexd. Recommended packages would
+        # bring a display manager, and Xvfb would turn plexd's auto away
+        # from GNOME Shell.
+        fmt = self.load_desktop_composition()[1]["transforms"][0]["string"]["fmt"]
+        msg = email.message_from_string(fmt % "#cloud-config\n")
+        script = [part for part in msg.walk() if not part.is_multipart()][1]
+        self.assertEqual("00-plexsphere-desktop.sh", script.get_filename())
+        self.assertLess(script.get_filename(), "runcmd")
+        payload = script.get_payload()
+        self.assertEqual("#!/bin/sh\nset -eu\n", payload[: len("#!/bin/sh\nset -eu\n")])
+        installs = [line for line in payload.replace("\\\n", " ").splitlines() if " install " in line]
+        self.assertEqual(1, len(installs))
+        words = installs[0].split()
+        self.assertIn("-y", words)
         self.assertEqual(
-            [["floating-ip-network"], ["floating-ip", "floating-ip-association"]],
             [
-                [name for name in names if re.search("^" + f["name"] + "$", name)]
-                for f in pipeline[1]["input"]["filters"]
+                "gnome-shell", "pipewire", "wireplumber", "dbus-user-session", "libpam-systemd",
+                "ptyxis", "nautilus", "epiphany-browser",
             ],
+            words[words.index("--no-install-recommends") + 1:],
         )
-        for template in templates:
-            if not template["name"].startswith("floating-ip"):
-                continue
-            for patch in template.get("patches", []):
-                with self.subTest(template=template["name"], patch=patch["toFieldPath"]):
-                    self.assertNotEqual("Required", patch.get("policy", {}).get("fromFieldPath"))
 
     def test_bad_source_fails_through_validate_blueprint(self) -> None:
         got = self.validate_copy(lambda m: self.set_on_image_id(m, source="openstack.flavour"))

@@ -35,6 +35,7 @@ its composition.
 | [`aws-s3-bucket`](catalog/aws-s3-bucket/)                         | AWS S3 Bucket                | aws                          | `provider-secret`      | `XAWSS3Bucket`            |
 | [`hetzner-server`](catalog/hetzner-server/)                       | Hetzner Cloud Server         | hetzner                      | `cloud-init-user-data` | `XHetznerServer`          |
 | [`openstack-instance`](catalog/openstack-instance/)               | OpenStack Instance           | openstack                    | `cloud-init-user-data` | `XOpenStackInstance`      |
+| [`openstack-desktop-instance`](catalog/openstack-desktop-instance/) | OpenStack Desktop Instance | openstack                    | `cloud-init-user-data` | `XOpenStackDesktopInstance` |
 | [`openstack-landing-zone`](catalog/openstack-landing-zone/)       | OpenStack Landing Zone       | openstack                    | `provider-secret`      | `XOpenStackLandingZone`   |
 | [`generic-vm`](catalog/generic-vm/)                               | Generic VM                   | aws, gcp, hetzner, openstack | `cloud-init-user-data` | `XGenericVM`              |
 | [`kubernetes-cloudless-node`](catalog/kubernetes-cloudless-node/) | Cloudless Kubernetes Node    | aws                          | `helm-values`          | `XKubernetesCloudlessNode` |
@@ -147,6 +148,59 @@ source `openstack.network`, the network the port attaches to),
 default, source `openstack.external-network`; without it the server gets
 no floating IP).
 
+**`openstack-desktop-instance`** — An `openstack-instance` server that
+installs a GNOME desktop at first boot, so that plexd on it offers
+desktop sessions in the mode `new_desktop`. It composes the eight
+resources of `openstack-instance` `v1alpha4`, takes its five request
+parameters and reports its three status fields; a catalog test in
+[`scripts/test_validate.py`](scripts/test_validate.py) holds the two
+compositions, schemas and parameter lists in step. The one difference is
+the server's user data: a multipart document whose first part is the
+broker's cloud-init document, unchanged, and whose second part is the
+shell script `00-plexsphere-desktop.sh`. The script runs `apt-get
+install --no-install-recommends` for `gnome-shell`, `pipewire`,
+`wireplumber`, `dbus-user-session` and `libpam-systemd`, the packages of
+plexd's desktop E2E image, and for `ptyxis` (terminal), `nautilus` (file
+manager) and `epiphany-browser` (GNOME Web). Recommended packages would
+add 373 packages, among them a display manager (`gdm3`) and
+`gnome-session`, and plexd starts GNOME Shell without them. No `xvfb` is
+installed: with `Xvfb` on `PATH`, plexd's default `auto` looks for an X
+session before GNOME Shell. Firefox and Chromium are snaps on Ubuntu
+26.04, so the browser is GNOME Web from the archive.
+
+cloud-init runs the script before its file `runcmd`, whose entries
+install, join and start plexd, so the server reaches `Ready` only once
+the desktop is installed. The install was not measured on a server; the
+same `apt-get` line installs 574 packages in an `ubuntu:26.04`
+container. A deployment whose `PLEXSPHERE_PROVISIONING_BROKER_TOKEN_TTL`
+(default `1h`, floor 5 minutes) is shorter than the install cannot enrol
+these servers. The server must reach the package mirror of its image.
+The smallest flavor that runs GNOME Shell was not measured. Ubuntu 26.04
+is the only supported image, as the `imageId` hint in the console says;
+nothing checks the image, and a server booted from another one runs the
+script and may come up without a desktop. The desktop is for the image's
+user `ubuntu`: once the console shows the server `Ready`, open one from
+the console or with
+`plexctl desktop --resource-id <id> --mode new_desktop --user ubuntu`.
+
+When the install fails (no mirror, a package that no longer exists,
+dpkg's lock still held after 300 seconds), `apt-get` exits 100 and the
+script ends. `/var/log/cloud-init-output.log` shows
+`plexsphere desktop: installing GNOME Shell` without
+`plexsphere desktop: GNOME Shell is installed`, and cloud-init logs
+`Runparts: 1 failures (00-plexsphere-desktop.sh) in 2 attempted commands`.
+It runs `runcmd` all the same, so plexd joins and the server reaches
+`Ready` without a desktop. plexd then declines a `new_desktop` attach
+with `new_desktop_unavailable` and
+`this Node has no desktop to start: it needs Xvfb and an X session, or GNOME Shell`.
+Running `/var/lib/cloud/instance/scripts/00-plexsphere-desktop.sh` again
+as root is safe, because `apt-get install` skips what is installed. A
+management cluster needs `function-cel-filter`, which it already has
+when it imported `openstack-instance` `v1alpha4`. Declares
+`meshRole: node` explicitly.
+Request parameters: those of `openstack-instance`; the description of
+`imageId` adds that Ubuntu 26.04 is the only supported image.
+
 **`openstack-landing-zone`** — A private network, a subnet and a router
 whose gateway sits on the cloud's external network, plus the router
 interface, for `openstack-instance` servers to attach to by network
@@ -221,6 +275,8 @@ object (`x-kubernetes-preserve-unknown-fields`) that preserves the broker's
 request parameters verbatim for the composition to consume. Blueprints that
 boot through cloud-init additionally expose a `userData` string, which the
 composition copies onto the provider's native user-data field.
+`openstack-desktop-instance` sends the `userData` string as the first
+part of a multipart document whose second part installs its desktop.
 
 ### Mesh role
 
@@ -241,7 +297,8 @@ registers against the control plane); `aws-s3-bucket` and
 `openstack-landing-zone` are `standalone`: the broker drives the bucket
 `Pending → Provisioning → Ready` against a local AWS emulator with no
 node to wait on, and the landing zone the same way against OpenStack.
-`openstack-instance` declares `node` explicitly. The remaining four
+`openstack-instance` and `openstack-desktop-instance` declare `node`
+explicitly. The remaining four
 blueprints omit the field and inherit the `node` default.
 
 ### Cloud tags
@@ -277,9 +334,10 @@ composition patches `spec.cloudTags`.
 - **XRD API version:** `apiextensions.crossplane.io/v2`.
 - **Composition API version:** `apiextensions.crossplane.io/v1`, run in
   `Pipeline` mode with one `function-patch-and-transform` step that
-  renders the composed resources. `openstack-instance` follows it with a
-  `function-cel-filter` step that drops the floating-IP resources a
-  composite does not request.
+  renders the composed resources. `openstack-instance` and
+  `openstack-desktop-instance` follow it with a `function-cel-filter`
+  step that drops the floating-IP resources a composite does not
+  request.
 - **Composition name** matches the blueprint slug.
 - Every YAML file carries an SPDX header. The compositions document their
   base-resource choices inline as `DECISION:` notes.
